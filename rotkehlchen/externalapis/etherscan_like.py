@@ -634,6 +634,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            filtered_delegatecalls: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmInternalTransaction]]:
         ...
 
@@ -645,6 +646,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlist'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            filtered_delegatecalls: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmTransaction]]:
         ...
 
@@ -655,6 +657,7 @@ class EtherscanLikeApi(ABC):
             action: Literal['txlist', 'txlistinternal'],
             period_or_hash: TimestampOrBlockRange | EVMTxHash | None = None,
             tx_timestamp: Timestamp | None = None,
+            filtered_delegatecalls: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[EvmTransaction]] | Iterator[list[EvmInternalTransaction]]:
         """Gets a list of transactions (either normal or internal) for an account.
 
@@ -689,6 +692,11 @@ class EtherscanLikeApi(ABC):
 
         transactions: list[EvmTransaction] | list[EvmInternalTransaction] = []
         is_internal = action == 'txlistinternal'
+        if filtered_delegatecalls is not None:
+            # The next indexer may be retried after a previous one failed before yielding.
+            filtered_delegatecalls.clear()
+            if not is_internal or parent_tx_hash is None or account is not None:
+                filtered_delegatecalls = None
 
         while True:
             if len(result := self._query(
@@ -708,6 +716,8 @@ class EtherscanLikeApi(ABC):
                 try:  # Handle normal transactions. Internal dict does not contain a hash sometimes
                     if is_internal or entry['hash'].startswith('GENESIS') is False:
                         if is_internal and entry.get('callType') == 'delegatecall':
+                            if filtered_delegatecalls is not None:
+                                filtered_delegatecalls.append(entry)
                             log.debug(f'Skipping delegatecall internal tx {entry.get("hash")} on {chain_id.to_name()}')  # noqa: E501
                             continue
                         tx, _ = deserialize_evm_transaction(  # type: ignore
