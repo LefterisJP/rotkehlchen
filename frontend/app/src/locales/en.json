@@ -8836,6 +8836,11 @@
             "valid": "The signature is invalid, fill it with valid signature"
           }
         },
+        "transfer": {
+          "from_receive": "The addresses were swapped to keep the receiving account as the recipient. Check both addresses before saving.",
+          "recipient": "Recipient Address",
+          "sender": "Sender Address"
+        },
         "tx_hash": {
           "validation": {
             "non_empty": "The tx hash field cannot be empty.",

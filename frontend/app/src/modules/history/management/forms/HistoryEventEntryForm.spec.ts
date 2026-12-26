@@ -664,6 +664,102 @@ describe('forms/HistoryEventEntryForm.vue, an evm event', () => {
     expect(wrapper.findAll('[data-testid=counterparty] .selections span')).toHaveLength(get(counterparties).length);
   });
 
+  describe('ordinary EVM transfer direction', () => {
+    const sender = '0x1111111111111111111111111111111111111111';
+    const recipient = '0x2222222222222222222222222222222222222222';
+
+    async function edit(eventType: string, overrides: Partial<EvmHistoryEvent> = {}): Promise<void> {
+      const incoming = eventType === 'receive';
+      const event: EvmHistoryEvent = {
+        ...group,
+        address: incoming ? sender : recipient,
+        eventSubtype: 'none',
+        eventType,
+        locationLabel: incoming ? recipient : sender,
+        userNotes: '',
+        ...overrides,
+      };
+      wrapper = createWrapper({ props: { data: { event, nextSequenceId: '1', type: 'edit' } } });
+      await vi.advanceTimersToNextTimerAsync();
+      editHistoryEventMock.mockResolvedValueOnce({ success: true });
+    }
+
+    async function pick(eventType: string, eventSubtype = 'none'): Promise<void> {
+      wrapper.getComponent({ name: 'HistoryEventActionPicker' }).vm.$emit('update:modelValue', { eventSubtype, eventType });
+      await nextTick();
+    }
+
+    it.each(['receive', 'spend', 'transfer'])('should show and save the correct sender and recipient when editing a %s', async (action) => {
+      await edit(action);
+      await pick('transfer');
+      await wrapper.get('[data-testid=amount] input').setValue('2');
+      expect(wrapper.get('[data-testid=location-label]').attributes('label')).toBe('transactions.events.form.transfer.sender');
+      expect(wrapper.get('[data-testid=address]').text()).toContain('transactions.events.form.transfer.recipient');
+      expect(wrapper.text().includes('transactions.events.form.transfer.from_receive')).toBe(action === 'receive');
+
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({
+        address: recipient,
+        eventSubtype: 'none',
+        eventType: 'transfer',
+        locationLabel: sender,
+      }));
+    });
+
+    it('should keep manual changes to both addresses when switching back and forth', async () => {
+      await edit('receive');
+      await pick('transfer');
+      const newSender = '0x3333333333333333333333333333333333333333';
+      const newRecipient = '0x4444444444444444444444444444444444444444';
+      await wrapper.get('[data-testid=location-label] input').setValue(newSender);
+      await wrapper.get('[data-testid=address] input').setValue(newRecipient);
+      await pick('receive');
+
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(newSender);
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe(newRecipient);
+      expect(wrapper.text()).not.toContain('transactions.events.form.transfer.from_receive');
+      await pick('transfer');
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({ address: newRecipient, locationLabel: newSender }));
+    });
+
+    it('should keep the receiver and leave a missing sender for the user to enter', async () => {
+      await edit('receive', { address: null });
+      await pick('transfer');
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe('');
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(recipient);
+      await wrapper.get('[data-testid=location-label] input').setValue(sender);
+      expect((await wrapper.vm.save()).ok).toBe(true);
+      expect(editHistoryEventMock).toHaveBeenCalledWith(expect.objectContaining({ address: recipient, locationLabel: sender }));
+    });
+
+    it('should load another event without swapping its stored addresses', async () => {
+      await edit('receive');
+      await pick('transfer');
+      const event = { ...group, address: recipient, eventType: 'transfer', identifier: 2, locationLabel: sender };
+      await wrapper.setProps({ data: { event, nextSequenceId: '1', type: 'edit' } });
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe(sender);
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(recipient);
+      expect(wrapper.text()).not.toContain('transactions.events.form.transfer.from_receive');
+    });
+
+    it('should leave protocol transfers and their address fields alone', async () => {
+      await edit('receive', { counterparty: 'uniswap-v3' });
+      await pick('transfer');
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe(recipient);
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(sender);
+      expect(wrapper.get('[data-testid=location-label]').attributes('label')).toBe('transactions.events.form.account_address.label');
+    });
+
+    it('should leave other transfer subtypes alone', async () => {
+      await edit('receive');
+      await pick('transfer', 'donate');
+      expect(wrapper.get<HTMLInputElement>('[data-testid=location-label] input').element.value).toBe(recipient);
+      expect(wrapper.get<HTMLInputElement>('[data-testid=address] input').element.value).toBe(sender);
+      expect(wrapper.get('[data-testid=location-label]').attributes('label')).toBe('transactions.events.form.account_address.label');
+    });
+  });
+
   it('should add a new evm event when form is submitted', async () => {
     wrapper = createWrapper();
     await nextTick();

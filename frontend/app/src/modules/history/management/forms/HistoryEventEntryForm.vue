@@ -3,7 +3,7 @@ import type { EventEntryKind } from '@/modules/history/management/forms/event-en
 import { HistoryEventEntryType } from '@rotki/common';
 import { RuiDivider, RuiTextArea, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import CounterpartyInput from '@/modules/history/events/mapping/CounterpartyInput.vue';
@@ -48,6 +48,14 @@ const { state } = form;
 
 const isInformationalEvent = computed<boolean>(() => state.eventType === 'informational');
 
+const isTransfer = computed<boolean>(() => get(isEvm) && state.eventType === 'transfer' && state.eventSubtype === 'none' && !state.counterparty);
+const fromReceive = computed<boolean>(() => get(isTransfer)
+  && data.type === 'edit'
+  && data.event.entryType === HistoryEventEntryType.EVM_EVENT
+  && data.event.eventType === 'receive'
+  && (!data.event.eventSubtype || data.event.eventSubtype === 'none')
+  && !data.event.counterparty);
+
 const txRefLabel = computed<string>(() => {
   if (get(isEvm))
     return t('common.tx_hash');
@@ -60,6 +68,12 @@ function touchEventType(): void {
   form.touch('eventType');
   form.touch('eventSubtype');
 }
+
+// Only swap live edits within one event. A receive stores its recipient in locationLabel.
+watch([() => data, fromReceive], ([current, incoming], [previous, wasIncoming]) => {
+  if (current === previous && incoming !== wasIncoming)
+    [state.locationLabel, state.address] = [state.address, state.locationLabel];
+});
 
 defineExpose({
   errorCount: form.errorCount,
@@ -132,6 +146,13 @@ defineExpose({
       class="mb-4"
       @touch="touchEventType()"
     />
+    <p
+      v-if="fromReceive"
+      class="text-rui-text-secondary text-sm mb-3"
+      role="status"
+    >
+      {{ t('transactions.events.form.transfer.from_receive') }}
+    </p>
 
     <HistoryEventAssetPriceForm
       v-if="isBitcoin"
@@ -166,6 +187,7 @@ defineExpose({
       v-if="hasAddress"
       v-model:location-label="state.locationLabel"
       v-model:address="state.address"
+      :transfer="isTransfer"
       :location="state.location"
       :error-messages="{
         locationLabel: form.errors('locationLabel'),
