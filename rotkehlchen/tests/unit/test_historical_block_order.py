@@ -123,7 +123,9 @@ def test_balance_block_order(database: DBHandler, stop: bool, sequence: int) -> 
     assert manager.get_balances(query) == (False, {A_ETH: FVal(2)})
 
 
-@pytest.mark.parametrize('case', ['distinct', 'same', 'missing', 'placeholder', 'edited', 'other'])
+@pytest.mark.parametrize('case', [
+    'distinct', 'same', 'missing', 'placeholder', 'edited', 'subsecond', 'other',
+])
 def test_block_order_scope(database: DBHandler, case: str) -> None:
     """A different chain retains its slot. Only fully comparable blocks are sorted."""
     early, late = _parents()
@@ -137,7 +139,7 @@ def test_block_order_scope(database: DBHandler, case: str) -> None:
         DBEvmTx(database).add_transactions(
             cursor, [late] if case == 'missing' else [late, early], relevant_address=None,
         )
-        DBHistoryEvents(database).add_history_events(cursor, [
+        events = [
             make_evm_event(
                 _TIME, HistoryEventType.RECEIVE, '4',
                 location=LOCATION_ARBITRUM_ONE, tx_ref=late.tx_hash,
@@ -147,7 +149,11 @@ def test_block_order_scope(database: DBHandler, case: str) -> None:
                 _TIME, HistoryEventType.RECEIVE, '2',
                 location=LOCATION_ARBITRUM_ONE, tx_ref=early.tx_hash,
             ),
-        ])
+        ]
+        if case == 'subsecond':
+            for event in events:
+                event.timestamp = TimestampMS(event.timestamp + 1)
+        DBHistoryEvents(database).add_history_events(cursor, events)
 
     assert process_historical_balances(database, database.msg_aggregator)
     with database.conn.read_ctx() as cursor:

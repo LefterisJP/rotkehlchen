@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.locations.chains import is_evm_location, location_to_chain_id
+from rotkehlchen.utils.misc import ts_sec_to_ms
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -22,12 +23,12 @@ type BlockNumbers = dict[LocationIdentifier, dict[bytes, int]]
 def transaction_blocks(
         database: DBHandler,
         keys: set[tuple[bytes, int]],
-) -> dict[tuple[bytes, int], tuple[int, int]]:
-    """Read each requested parent once per chain, including its original timestamp."""
+) -> dict[tuple[bytes, int], tuple[int, TimestampMS]]:
+    """Read each requested parent once per chain, including its timestamp in milliseconds."""
     if not keys:
         return {}
 
-    blocks: dict[tuple[bytes, int], tuple[int, int]] = {}
+    blocks: dict[tuple[bytes, int], tuple[int, TimestampMS]] = {}
     hashes_by_chain: defaultdict[int, list[bytes]] = defaultdict(list)
     for tx_hash, chain_id in keys:
         hashes_by_chain[chain_id].append(tx_hash)
@@ -36,7 +37,7 @@ def transaction_blocks(
         for chain_id, tx_hashes in hashes_by_chain.items():
             for chunk, placeholders in get_query_chunks(data=tx_hashes):
                 blocks.update({
-                    (bytes(tx_hash), chain_id): (block_number, timestamp)
+                    (bytes(tx_hash), chain_id): (block_number, ts_sec_to_ms(timestamp))
                     for tx_hash, block_number, timestamp in cursor.execute(
                         'SELECT tx_hash, block_number, timestamp FROM evm_transactions '
                         f'WHERE chain_id=? AND tx_hash IN ({placeholders})',
@@ -113,7 +114,7 @@ def order_balance_events(
             by_hash = {
                 ref: parent[0] for ref in refs
                 if (parent := blocks.get((ref, chain_id))) is not None and
-                parent[0] > 0 and parent[1] == timestamp // 1000
+                parent[0] > 0 and parent[1] == timestamp
             }
             if len(by_hash) == len(refs) and len(set(by_hash.values())) > 1:
                 order[location] = by_hash
