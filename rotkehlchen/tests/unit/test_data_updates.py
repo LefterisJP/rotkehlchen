@@ -1564,6 +1564,79 @@ def test_accounting_rule_default_recovery(data_updater: RotkiDataUpdater) -> Non
             ) is None
 
 
+@pytest.mark.parametrize('bad_update', [
+    {'accounting_treatment': False},
+    {'accounting_treatment': []},
+    {'accounting_treatment': ''},
+])
+def test_invalid_accounting_treatment(data_updater: RotkiDataUpdater, bad_update: dict) -> None:
+    """Only an explicit null can remove a published treatment."""
+    database = data_updater.user_db
+    original = ACCOUNTING_RULES_DATA['accounting_rules'][1] | {'accounting_treatment': 'swap'}
+    with patch('rotkehlchen.db.updates.query_file', return_value={'accounting_rules': [original]}):
+        assert data_updater.update_single(UpdateType.ACCOUNTING_RULES, 0, 1, {})
+
+    with (
+        patch('rotkehlchen.db.updates.query_file', return_value={
+            'accounting_rules': [original | bad_update],
+        }),
+        patch.object(data_updater, '_get_remote_info_json', return_value={
+            'accounting_rules': {'latest': 1},
+        }),
+    ):
+        assert not data_updater.update_single(UpdateType.ACCOUNTING_RULES, 1, 2, {})
+        with pytest.raises(RemoteError):
+            data_updater.reset_accounting_rules()
+
+    (current,), _ = DBAccountingRules(database).query_rules(AccountingRulesFilterQuery.make())
+    assert current.rule.accounting_treatment == TxAccountingTreatment.SWAP
+    with database.conn.read_ctx() as cursor:
+        assert data_updater._check_for_last_version(cursor, UpdateType.ACCOUNTING_RULES) == 1
+
+
+@pytest.mark.parametrize('limits', [
+    {'1': []},
+    {'1': {'min_version': 'invalid'}},
+    {'1': {'max_version': False}},
+])
+def test_invalid_historical_accounting_limits(
+        data_updater: RotkiDataUpdater,
+        limits: dict,
+) -> None:
+    """Invalid earlier limits must leave the baseline unknown and the update pending."""
+    with (
+        patch('rotkehlchen.db.updates.query_file', return_value=ACCOUNTING_RULES_DATA),
+        patch.object(data_updater, '_get_remote_info_json', return_value={
+            'accounting_rules': {'latest': 2, 'limits': limits},
+        }),
+    ):
+        assert not data_updater.update_single(UpdateType.ACCOUNTING_RULES, 1, 2, limits)
+        with pytest.raises(RemoteError):
+            data_updater.reset_accounting_rules()
+
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert data_updater.user_db.get_static_cache(
+            cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
+        ) is None
+        assert cursor.execute('SELECT 1 FROM accounting_rules').fetchone() is None
+
+
+@pytest.mark.parametrize('metadata', [
+    {},
+    {'accounting_rules': {'latest': True}},
+    {'accounting_rules': {'latest': 1, 'limits': []}},
+])
+def test_reset_invalid_accounting_metadata(data_updater: RotkiDataUpdater, metadata: dict) -> None:
+    with (
+        patch.object(data_updater, '_get_remote_info_json', return_value=metadata),
+        patch('rotkehlchen.db.updates.query_file', return_value=ACCOUNTING_RULES_DATA) as fetch,
+        pytest.raises(RemoteError),
+    ):
+        data_updater.reset_accounting_rules()
+
+    fetch.assert_not_called()
+
+
 def test_reset_accounting_rules(data_updater: RotkiDataUpdater) -> None:
     """Resetting accounting rules wipes all user customizations and restores the defaults, while
     leaving the user's rules untouched if the data repo can not be reached."""

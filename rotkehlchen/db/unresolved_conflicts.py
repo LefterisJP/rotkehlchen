@@ -44,7 +44,10 @@ def build_rule_from_remote_data(remote_data: dict[str, Any]) -> BaseEventSetting
         taxable=remote_data['taxable'],
         count_entire_amount_spend=remote_data['count_entire_amount_spend'],
         count_cost_basis_pnl=remote_data['count_cost_basis_pnl'],
-        accounting_treatment=TxAccountingTreatment.deserialize(remote_data['accounting_treatment']) if remote_data['accounting_treatment'] else None,  # noqa: E501
+        accounting_treatment=(
+            TxAccountingTreatment.deserialize(treatment)
+            if (treatment := remote_data['accounting_treatment']) is not None else None
+        ),
     )
 
 

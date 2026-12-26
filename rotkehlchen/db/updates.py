@@ -501,17 +501,27 @@ class RotkiDataUpdater:
         applied_version, rules_data = 0, []
         for update_version in range(1, latest_version + 1):  # replay every applicable version
             checkpoint()
-            version_info = limits.get(str(update_version), {})
-            if (
-                (min_version := version_info.get('min_version')) is not None and
-                pversion.parse(min_version) > self.version
-            ):
-                break  # all later versions are also unavailable for this rotki version
-            if (
-                (max_version := version_info.get('max_version')) is not None and
-                pversion.parse(max_version) < self.version
-            ):
-                continue
+            if not isinstance(version_info := limits.get(str(update_version), {}), dict):
+                raise RemoteError(
+                    f'Invalid accounting rule limits for v{update_version}',
+                    cause=FailureCause.BAD_DATA,
+                )
+            try:
+                if (
+                    (min_version := version_info.get('min_version')) is not None and
+                    pversion.parse(min_version) > self.version
+                ):
+                    break  # all later versions are also unavailable for this rotki version
+                if (
+                    (max_version := version_info.get('max_version')) is not None and
+                    pversion.parse(max_version) < self.version
+                ):
+                    continue
+            except (TypeError, InvalidVersion) as e:
+                raise RemoteError(
+                    f'Invalid accounting rule limits for v{update_version}: {e!s}',
+                    cause=FailureCause.BAD_DATA,
+                ) from e
 
             file_url = f'https://raw.githubusercontent.com/rotki/data/{self.branch}/updates/{UpdateType.ACCOUNTING_RULES.value}/v{update_version}.json'
             remote = query_file(file_url, True)  # RemoteError here aborts before any DB change
@@ -546,10 +556,15 @@ class RotkiDataUpdater:
         - RemoteError: if the rotki data repo could not be reached or returned no rules. The
         user's existing rules are left untouched in that case.
         """
-        info = self._get_remote_info_json()[UpdateType.ACCOUNTING_RULES.value]
-        applied_version, defaults = self._fetch_accounting_rules(
-            info['latest'], info.get('limits', {}),
-        )
+        if (
+            not isinstance(metadata := self._get_remote_info_json(), dict) or
+            not isinstance(info := metadata.get(UpdateType.ACCOUNTING_RULES.value), dict) or
+            type(info.get('latest')) is not int or
+            not isinstance(limits := info.get('limits', {}), dict)
+        ):
+            raise RemoteError('Invalid accounting rule metadata', cause=FailureCause.BAD_DATA)
+
+        applied_version, defaults = self._fetch_accounting_rules(info['latest'], limits)
 
         checkpoint()
         rules_db = DBAccountingRules(self.user_db)
