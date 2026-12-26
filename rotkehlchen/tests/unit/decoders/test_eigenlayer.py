@@ -358,6 +358,11 @@ def test_create_delayed_withdrawals(ethereum_inquirer, ethereum_accounts):
         notes=f'Start a delayed withdrawal of {withdrawal_amount} ETH from Eigenlayer by processing 20 partial and 0 full beaconchain withdrawals',  # noqa: E501
         counterparty=CPT_EIGENLAYER,
         address=EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+        extra_data={
+            'recipient': ethereum_accounts[0],
+            'amount': withdrawal_amount,
+            'delayed_withdrawal_index': 60,
+        },
     )]
     assert events == expected_events
 
@@ -874,6 +879,7 @@ def test_claim_delayed_withdrawals(ethereum_inquirer, ethereum_accounts):
         notes=f'Withdraw {withdrawal_amount} ETH from Eigenlayer delayed withdrawals',
         counterparty=CPT_EIGENLAYER,
         address=EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
+        extra_data={'delayed_withdrawals_completed': 2},
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=160,

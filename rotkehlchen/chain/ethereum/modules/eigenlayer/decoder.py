@@ -360,6 +360,11 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             asset=A_ETH,
             amount=ZERO,
             location_label=pod_owner,
+            extra_data={
+                'recipient': recipient,
+                'amount': str(amount),
+                'delayed_withdrawal_index': int.from_bytes(context.tx_log.data[96:]),
+            },
             notes=notes,
             counterparty=CPT_EIGENLAYER,
             address=context.tx_log.address,
@@ -377,7 +382,8 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         if not self._match_native_payout(
-            context, context.tx_log.address, recipient, amount, delayed=True,
+            context, context.tx_log.address, recipient, amount,
+            delayed_withdrawals_completed=int.from_bytes(context.tx_log.data[64:]),
         ):
             log.error(
                 'Did not find matching EigenLayer ETH transfer for delayed withdrawal claim in %s',
@@ -393,7 +399,7 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             recipient: ChecksumEvmAddress,
             amount: FVal,
             *,
-            delayed: bool = False,
+            delayed_withdrawals_completed: int | None = None,
     ) -> bool:
         """Reclassify one payout to avoid counting the same validator withdrawal twice."""
         for event in context.decoded_events:
@@ -409,8 +415,12 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
                 event.event_type = HistoryEventType.TRANSFER
                 event.counterparty = CPT_EIGENLAYER
                 event.notes = f'Withdraw {amount} ETH from Eigenlayer'
-                if delayed:
+                if delayed_withdrawals_completed is not None:
                     event.notes += ' delayed withdrawals'
+                    # The count is cumulative per recipient and one claim can pay many requests.
+                    event.extra_data = (event.extra_data or {}) | {
+                        'delayed_withdrawals_completed': delayed_withdrawals_completed,
+                    }
                 return True
 
         return False

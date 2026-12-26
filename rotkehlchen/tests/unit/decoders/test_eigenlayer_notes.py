@@ -84,10 +84,10 @@ def test_eigenlayer_multiple_requests(
         second := _request(owner, 6, 4, 1),
         third := _request(owner, 7, 2, 2),
     ]
-    for request, amount, suffix in (
-            (first, 1, ' by processing 1 partial and 0 full beaconchain withdrawals'),
-            (second, 4, ' by processing 2 partial and 1 full beaconchain withdrawals'),
-            (third, 2, ''),
+    for request, position, amount, suffix in (
+            (first, 0, 1, ' by processing 1 partial and 0 full beaconchain withdrawals'),
+            (second, 1, 4, ' by processing 2 partial and 1 full beaconchain withdrawals'),
+            (third, 2, 2, ''),
     ):
         result = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
             tx_log=request, transaction=tx, action_items=[], all_logs=logs, decoded_events=[],
@@ -100,6 +100,9 @@ def test_eigenlayer_multiple_requests(
         assert event.amount == ZERO
         assert event.counterparty == CPT_EIGENLAYER
         assert event.location_label == owner
+        assert event.extra_data == {
+            'recipient': owner, 'amount': str(amount), 'delayed_withdrawal_index': position,
+        }
 
 
 @pytest.mark.parametrize('case', [
@@ -185,6 +188,11 @@ def test_eigenlayer_request_scope(
     if case in ('other_router', 'extra_transfer', 'anonymous', 'empty_redemption'):
         expected += ' by processing 1 partial and 0 full beaconchain withdrawals'
     assert event.location_label == (other if case == 'recipient_only' else owner)
+    assert event.extra_data == {
+        'recipient': other if case == 'forwarded' else owner,
+        'amount': str(amount),
+        'delayed_withdrawal_index': 0,
+    }
     assert event.notes == expected
 
 
