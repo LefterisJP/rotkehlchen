@@ -1,4 +1,5 @@
 from collections import defaultdict
+from copy import copy
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -30,6 +31,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
     A_COMP,
     A_ETH,
+    A_OP,
     A_POL,
     A_USDC,
     A_WBTC,
@@ -82,10 +84,12 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize('supply', [True, False])
 @pytest.mark.parametrize('native', [True, False])
+@pytest.mark.parametrize('debt', [True, False])
 def test_compound_v3_underlying_update(
         globaldb: GlobalDBHandler,
         supply: bool,
         native: bool,
+        debt: bool,
 ) -> None:
     """A registered decoder must pick up a repaired market without restarting the app."""
     market = string_to_evm_address('0xE36A30D249f7761327fd973001A32010b521b6Fd')
@@ -126,9 +130,26 @@ def test_compound_v3_underlying_update(
         event_subtype=HistoryEventSubType.NONE, asset=A_ETH if native else A_WETH_OPT,
         amount=FVal(2), address=OPTIMISM_BULKER_ADDRESS if native else market,
     )
+    other_asset = copy(event)
+    other_asset.sequence_index, other_asset.asset = 1, A_OP
+    other_amount = copy(event)
+    other_amount.sequence_index, other_amount.amount = 2, FVal(1)
+    other_wallet = copy(event)
+    other_wallet.sequence_index, other_wallet.location_label = 3, make_evm_address()
+    # A previous operation minted or burned shares for the same wallet. A repayment or
+    # borrow can also be followed by a separate deposit or redemption in this transaction.
+    previous = copy(shares)
+    previous.log_index = 1
+    logs = [previous, movement]
+    if debt:
+        following = copy(movement)
+        following.log_index, shares.log_index = 3, 4
+        logs.append(following)
+    logs.append(shares)
     context = DecoderContext(
         tx_log=movement, transaction=Mock(tx_hash=tx_hash),
-        decoded_events=[event], action_items=[], all_logs=[movement, shares],
+        decoded_events=[other_asset, other_amount, other_wallet, event], action_items=[],
+        all_logs=logs,
     )
     assert not decode(context, token).action_items
     assert all(
@@ -141,8 +162,21 @@ def test_compound_v3_underlying_update(
             'VALUES (?, ?, ?)', (A_WETH_OPT.identifier, '1.0', identifier),
         )
     AssetResolver.clean_memory_cache(identifier)
-    action, = decode(context, token).action_items
+    result = decode(context, token)
+    assert all(
+        unrelated.event_subtype == HistoryEventSubType.NONE
+        for unrelated in (other_asset, other_amount, other_wallet)
+    )
+    if debt:
+        assert not result.action_items
+        assert event.event_subtype == (
+            HistoryEventSubType.PAYBACK_DEBT if supply else HistoryEventSubType.GENERATE_DEBT
+        )
+        return
+
+    action, = result.action_items
     assert action.asset == token
+    assert action.match_log_index == shares.log_index
     assert action.to_event_subtype == (
         HistoryEventSubType.RECEIVE_WRAPPED if supply else HistoryEventSubType.RETURN_WRAPPED
     )
