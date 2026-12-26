@@ -1,7 +1,7 @@
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -22,11 +22,17 @@ from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind
+from rotkehlchen.history.data_issues.diagnostics import explain_data_issue, trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.transaction_diagnostics import (
+    compare_onchain_balance_changes,
+    inspect_transaction,
+)
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks.cost_basis import process_cost_basis
-from rotkehlchen.tasks.historical_balances import process_historical_balances
+from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     add_nontaxable_receive_rule,
@@ -42,6 +48,7 @@ from rotkehlchen.types import (
     ChainID,
     CostBasisMethod,
     Eth2PubKey,
+    EvmInternalTransaction,
     Price,
     SupportedBlockchain,
     Timestamp,
@@ -51,6 +58,7 @@ from rotkehlchen.utils.misc import address_to_bytes32, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChecksumEvmAddress
 
@@ -541,3 +549,186 @@ def test_eigenpod_exit_and_reward(
         issue.event_identifier for issue in DataIssuesManager(database).list_issues()
         if issue.kind == IssueKind.MISSING_PRICE
     ] == ([withdrawal] if missing_price else [])
+
+
+@pytest.mark.parametrize('case', ['pod', 'queue', 'request', 'claim', 'direct', 'unverified'])
+def test_eigenpod_diagnostics(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """A balance explanation must use the same verified owner and queue as the replay."""
+    _deploy(database, owner := ethereum_accounts[0], pod := make_evm_address())
+    request = _queue_event(owner, 1720000200, 0)
+    claim = _queue_event(
+        owner, 1720000300, 1, claim=True, amount='1' if case == 'unverified' else '0.125',
+    )
+    with database.user_write() as cursor:
+        history = DBHistoryEvents(database)
+        history.add_history_event(cursor, _sweep(pod))
+        if case == 'direct':
+            history.add_history_event(cursor, make_evm_event(
+                Timestamp(1720000200), HistoryEventType.TRANSFER, '0.125',
+                location_label=owner, address=pod, counterparty=CPT_EIGENLAYER,
+            ))
+        else:
+            history.add_history_events(cursor, [request, claim])
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    if case in {'pod', 'queue', 'direct'}:
+        trace = trace_bucket(database, Bucket(
+            LOCATION_ETHEREUM, pod, CPT_EIGENLAYER if case == 'queue' else None, A_ETH.identifier,
+        ))
+        assert [row['balance_after'] for row in trace['rows']] == ['0.125', '0']
+        assert trace['summary']['stored_balance_mismatches'] == 0
+        assert trace['summary']['stop_row_index'] is None
+        return
+
+    tx = inspect_transaction(
+        database, request.group_identifier if case == 'request' else claim.group_identifier,
+    )
+    assert tx is not None
+    if case == 'unverified':
+        assert all(row['bucket']['protocol'] is None for row in tx['net_effects'])
+        assert tx['events'][0]['rule'] == 'owned_address_transfer'
+        return
+
+    assert tx['events'][0]['rule'] == 'eigenpod_queue'
+    assert [
+        (entry['bucket']['location_label'], entry['bucket']['protocol'], entry['net_amount'])
+        for entry in tx['net_effects']
+    ] == (
+        [(pod, None, '-0.125'), (pod, CPT_EIGENLAYER, '0.125')] if case == 'request' else
+        [(pod, CPT_EIGENLAYER, '-0.125'), (owner, None, '0.125')]
+    )
+    assert [entry['bucket'] for entry in tx['events'][0]['effects']] == [
+        entry['bucket'] for entry in tx['net_effects']
+    ]
+
+
+def _record_native_movement(
+        cursor: DBCursor,
+        evm: DBEvmTx,
+        owner: ChecksumEvmAddress,
+        event: EvmEvent,
+        sender: ChecksumEvmAddress,
+        recipient: ChecksumEvmAddress,
+        block: int,
+) -> None:
+    evm.add_transactions(cursor, [replace(
+        make_ethereum_transaction(tx_hash=event.tx_ref),
+        from_address=owner, to_address=event.address, block_number=block,
+        timestamp=Timestamp(event.timestamp // 1000), value=0,
+    )], relevant_address=owner)
+    evm.add_or_ignore_receipt_data(cursor, ChainID.ETHEREUM, {
+        'transactionHash': event.tx_ref.hex(), 'contractAddress': None, 'status': 1, 'logs': [],
+    })
+    evm.add_evm_internal_transactions(cursor, [EvmInternalTransaction(
+        parent_tx_hash=event.tx_ref, chain_id=ChainID.ETHEREUM, trace_id=0,
+        from_address=sender, to_address=recipient, value=125 * 10**15, gas=30000, gas_used=25000,
+    )], relevant_address=owner)
+
+
+@pytest.mark.parametrize('case', ['sweep', 'request', 'claim'])
+def test_eigenpod_comparison(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        case: str,
+) -> None:
+    """Compare only the verified pod's ETH with the recorded native movement and block."""
+    _deploy(database, owner := ethereum_accounts[0], pod := make_evm_address())
+    request = _queue_event(owner, 1720000200, 0)
+    claim = _queue_event(owner, 1720000300, 1, claim=True)
+    router = EIGENPOD_DELAYED_WITHDRAWAL_ROUTER
+    evm = DBEvmTx(database)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [_sweep(pod), request, claim])
+        _record_native_movement(cursor, evm, owner, request, pod, router, 12)
+        _record_native_movement(cursor, evm, owner, claim, router, owner, 13)
+
+    if case != 'sweep':
+        tx = inspect_transaction(
+            database, (request if case == 'request' else claim).group_identifier,
+        )
+        assert tx is not None
+        comparison = tx['receipt_comparison']
+        assert comparison['available'] is True
+        assert comparison['discrepancies'] == []
+        assert comparison['observed_net_by_account_asset'] == [{
+            'account': pod if case == 'request' else owner, 'asset': A_ETH.identifier,
+            'net_amount': '-0.125' if case == 'request' else '0.125',
+        }]
+
+    evm_manager = MagicMock()
+    node = evm_manager.node_inquirer
+    node.chain_id = ChainID.ETHEREUM
+    node.native_token = A_ETH
+    node.get_block_timestamp.return_value = Timestamp({
+        'sweep': 1720000100, 'request': 1720000200, 'claim': 1720000300,
+    }[case])
+    node.query_archive_balance.side_effect = (
+        [FVal('0.125'), FVal(0)] if case == 'request' else [FVal(0), FVal('0.125')]
+    )
+    result = compare_onchain_balance_changes(
+        database, evm_manager, owner if case == 'claim' else pod, A_ETH,
+        {'sweep': 11, 'request': 12, 'claim': 13}[case],
+    )
+    assert result['difference'] == '0'
+    assert result['decoded_change'] == ('-0.125' if case == 'request' else '0.125')
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM blockchain_accounts WHERE account=?', (pod,),
+        ).fetchone() is None
+
+
+def test_eigenpod_stop_explanation(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """A verified request without a preceding withdrawal explains a real pod shortfall."""
+    _deploy(database, owner := ethereum_accounts[0], pod := make_evm_address())
+    with database.user_write() as cursor:
+        request = DBHistoryEvents(database).add_history_event(
+            cursor, _queue_event(owner, 1720000200, 0),
+        )
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    issue, = [
+        item for item in DataIssuesManager(database).list_issues()
+        if item.kind == IssueKind.NEGATIVE_BALANCE and item.location_label == pod
+    ]
+    explanation = explain_data_issue(database, issue.id)
+    assert explanation['facts']['bucket_stopped_at_this_event'] is True
+    assert explanation['trigger_event']['rule'] == 'eigenpod_queue'
+    effect, = explanation['same_transaction_effects_on_bucket']
+    assert effect['event_identifier'] == request
+    assert effect['signed_amount'] == '-0.125'
+
+
+@pytest.mark.parametrize('verified', [True, False])
+def test_eigenpod_direct_comparison(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        verified: bool,
+) -> None:
+    """Only a provable direct release can add the pod to a native receipt comparison."""
+    _deploy(
+        database, owner := ethereum_accounts[0], pod := make_evm_address(),
+        case='owned' if verified else 'no_receipt',
+    )
+    release = make_evm_event(
+        Timestamp(1720000200), HistoryEventType.TRANSFER, '0.125',
+        location_label=owner, address=pod, counterparty=CPT_EIGENLAYER,
+    )
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [_sweep(pod), release])
+        _record_native_movement(cursor, DBEvmTx(database), owner, release, pod, owner, 12)
+
+    tx = inspect_transaction(database, release.group_identifier)
+    assert tx is not None
+    comparison = tx['receipt_comparison']
+    assert comparison['available'] is True
+    assert {row['account'] for row in comparison['observed_net_by_account_asset']} == (
+        {pod, owner} if verified else {owner}
+    )
+    assert [row['account'] for row in comparison['discrepancies']] == ([] if verified else [pod])

@@ -307,6 +307,7 @@ class BucketEffectRule(StrEnum):
     IGNORED_PROTOCOL_DEBT_SETTLEMENT = 'ignored_protocol_debt_settlement'
     PROTOCOL_DEPOSIT_WITHDRAWAL = 'protocol_deposit_withdrawal'
     OWNED_ADDRESS_TRANSFER = 'owned_address_transfer'
+    EIGENPOD_QUEUE = 'eigenpod_queue'
     NO_BALANCE_DIRECTION = 'no_balance_direction'
     DELEGATION_MIGRATION = 'delegation_migration'
     PROTOCOL_LIQUIDATION = 'protocol_liquidation'
@@ -385,17 +386,12 @@ class Bucket(NamedTuple):
 
         See effects_with_rule for the cases handled.
         """
-        if (
-            eigenpod_moves and event.identifier is not None and
-            (move := eigenpod_moves.get(event.identifier)) is not None
-        ):
-            return cls.eigenpod_transfer(move)
-
         return cls.effects_with_rule(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
             single_exchange_labels=single_exchange_labels,
+            eigenpod_moves=eigenpod_moves,
         )[1]
 
     @classmethod
@@ -405,6 +401,7 @@ class Bucket(NamedTuple):
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
             single_exchange_labels: Mapping[str, str] | None = None,
+            eigenpod_moves: Mapping[int, EigenpodMove] | None = None,
     ) -> tuple[BucketEffectRule, BucketEffects]:
         """Returns the rule deciding the event's effects and the (Bucket, direction) pairs.
 
@@ -421,6 +418,12 @@ class Bucket(NamedTuple):
         - Everything else: tracked in wallet bucket, which for HyperCore activity is its own
           hyperliquid bucket (see _get_wallet_protocol)
         """
+        if (
+            eigenpod_moves and event.identifier is not None and
+            (move := eigenpod_moves.get(event.identifier)) is not None
+        ):
+            return BucketEffectRule.EIGENPOD_QUEUE, cls.eigenpod_transfer(move)
+
         # The real join and exit legs already account for every wallet movement.
         lp_profit = (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY)
         if (

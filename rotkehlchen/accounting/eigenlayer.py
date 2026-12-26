@@ -20,12 +20,15 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.types import ChainID, SupportedBlockchain
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import HistoryEventFilterQuery
     from rotkehlchen.db.history_events import DBHistoryEvents
@@ -172,17 +175,52 @@ def get_verified_eigenpods(cursor: DBCursor) -> dict[str, _Pod]:
     return pods
 
 
+def get_eigenpod_group_effects(
+        cursor: DBCursor,
+        events_db: DBHistoryEvents,
+        events: Sequence[HistoryBaseEntry],
+) -> tuple[dict[int, EigenpodMove], set[str]]:
+    """Return verified queue moves and pods with native transfers in this group only."""
+    relevant = [
+        event for event in events if isinstance(event, EvmEvent) and
+        event.location == LOCATION_ETHEREUM and event.asset == A_ETH and
+        event.counterparty == CPT_EIGENLAYER
+    ]
+    if not relevant or not (pods := get_verified_eigenpods(cursor)):
+        return {}, set()
+
+    native_pods: set[str] = {
+        event.address for event in relevant
+        if event.address is not None and (pod := pods.get(event.address)) is not None and
+        event.location_label == pod.owner and event.timestamp > pod.deployed and
+        event.event_type == HistoryEventType.TRANSFER and
+        event.event_subtype == HistoryEventSubType.NONE
+    }
+    ids = {
+        event.identifier for event in relevant
+        if event.identifier is not None and event.address == EIGENPOD_DELAYED_WITHDRAWAL_ROUTER
+    }
+    if not ids:
+        return {}, native_pods
+
+    moves = _queue_moves(cursor, events_db, pods)
+    group = {key: moves[key] for key in ids if key in moves}
+    native_pods.update(move.pod for move in group.values() if not move.is_claim)
+    return group, native_pods
+
+
 def get_accounting_events(
         cursor: DBCursor,
         events_db: DBHistoryEvents,
         event_filter: HistoryEventFilterQuery,
+        include_eigenpods: bool = True,
 ) -> tuple[list[HistoryBaseEntry], EigenpodInventory]:
     """Include verified validator withdrawals in both accounting passes.
 
     A pod can be explicitly tracked. Its existing withdrawals then follow the ordinary
     account filter once, regardless of whether a deployment was decoded.
     """
-    pods = get_verified_eigenpods(cursor)
+    pods = get_verified_eigenpods(cursor) if include_eigenpods else {}
     untracked = pods.keys() - {
         row[0] for row in cursor.execute(
             'SELECT account FROM blockchain_accounts WHERE blockchain=?',
