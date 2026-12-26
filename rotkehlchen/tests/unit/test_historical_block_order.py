@@ -4,24 +4,34 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.asset import Asset, CryptoAsset
+from rotkehlchen.assets.types import AssetType
 from rotkehlchen.balances.historical import HistoricalBalancesManager
-from rotkehlchen.constants.assets import A_DAI, A_ETH
+from rotkehlchen.constants.assets import A_ARB, A_DAI, A_ETH, A_WETH_ARB
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.bucket_state import make_bucket_key
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.bucket_state import (
+    invalidate_swapped_asset_identities,
+    make_bucket_key,
+)
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.cost_basis_context import get_missing_cost_basis_contexts
 from rotkehlchen.history.data_issues.diagnostics import trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.observations import (
+    get_wallet_observations,
+    record_token_detection_observations,
+)
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ARBITRUM_ONE
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction
-from rotkehlchen.types import ChainID, EventMetricKey, Timestamp, TimestampMS
+from rotkehlchen.types import ChainID, EventMetricKey, SupportedBlockchain, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -349,3 +359,50 @@ def test_profit_split_moves_preceding_slots(database: DBHandler) -> None:
                     'AND protocol IS NULL AND timestamp=? '
                     'ORDER BY sequence_index, event_identifier', (_TIME * 1000,),
                 ).fetchall() == [('3',), ('4',), ('5',), ('10',)]
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('replaced', [False, True])
+def test_replay_position_is_not_a_balance(database: DBHandler, replaced: bool) -> None:
+    """Moving a note must not create wallet evidence or invalidate an upgraded asset again."""
+    early, late = _parents()
+    asset = A_ARB
+    if replaced:
+        asset = Asset('before-upgrade')
+        GlobalDBHandler.add_asset(CryptoAsset.initialize(
+            identifier=asset.identifier, name=asset.identifier, symbol=asset.identifier,
+            asset_type=AssetType.OWN_CHAIN, swapped_for=CryptoAsset(A_ARB.identifier),
+        ))
+
+    with database.user_write() as cursor:
+        if replaced:
+            database.add_asset_identifiers(cursor, [asset.identifier])
+        DBEvmTx(database).add_transactions(cursor, [late, early], relevant_address=TEST_ADDR1)
+        DBHistoryEvents(database).add_history_events(cursor, [
+            make_evm_event(
+                _TIME, HistoryEventType.RECEIVE, location=LOCATION_ARBITRUM_ONE,
+                tx_ref=late.tx_hash, asset=A_WETH_ARB,
+            ),
+            make_evm_event(
+                _TIME, HistoryEventType.INFORMATIONAL, '0', sequence_index=7,
+                location=LOCATION_ARBITRUM_ONE, tx_ref=early.tx_hash, asset=asset,
+            ),
+        ])
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    with database.user_write() as cursor:
+        assert cursor.execute(
+            'SELECT sequence_index FROM event_metrics WHERE metric_key=?',
+            (EventMetricKey.REPLAY_POSITION.serialize(),),
+        ).fetchall() == [(0,)]
+        assert invalidate_swapped_asset_identities(cursor) is False
+        record_token_detection_observations(
+            write_cursor=cursor, blockchain=SupportedBlockchain.ARBITRUM_ONE,
+            address=TEST_ADDR1, amounts={}, previous_assets=(),
+            queried_assets=(A_ARB.identifier, A_WETH_ARB.identifier), observed_at=_TIME,
+        )
+
+    assert set(get_wallet_observations(database)) == {
+        (LOCATION_ARBITRUM_ONE, TEST_ADDR1, A_WETH_ARB.identifier),
+    }

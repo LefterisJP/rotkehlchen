@@ -1271,7 +1271,7 @@ def process_historical_balances(
             if order is not None:
                 applied_at_tie += 1
                 if applied_at_tie == len(order.events):
-                    _set_replay_positions(metrics_batch, tie_start, order)
+                    _set_replay_positions(metrics_batch, tie_start, order, swapped_asset_ids)
                     applied_at_tie = 0
 
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
@@ -1594,11 +1594,17 @@ def _mark_balances_for_retry(database: DBHandler, from_ts: TimestampMS | None) -
         invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
 
 
-def _set_replay_positions(metrics: list[MetricRow], start: int, order: BlockOrder) -> None:
+def _set_replay_positions(
+        metrics: list[MetricRow],
+        start: int,
+        order: BlockOrder,
+        swapped_asset_ids: Mapping[str, str],
+) -> None:
     """A split can reassign earlier slots. Finalize only after the whole tie is known.
 
     Store the position on the balance itself. A separate position is needed only for a
-    reordered event without a balance. Neither the decoded sequence nor fork openings change.
+    reordered event without a balance. It belongs to the event, so omit the wallet label to
+    keep it out of token detection and use the resolved asset to avoid invalidating upgrades.
     """
     positions = order.positions()
     recorded = set()
@@ -1611,9 +1617,10 @@ def _set_replay_positions(metrics: list[MetricRow], start: int, order: BlockOrde
     for position, event in enumerate(order.events):
         if event.identifier not in recorded and position != event.sequence_index:
             metrics.append((
-                event.identifier, event.location, event.location_label, None,
+                event.identifier, event.location, None, None,
                 EventMetricKey.REPLAY_POSITION.serialize(), str(position),
-                event.asset.identifier, event.timestamp, position, event.timestamp + position,
+                swapped_asset_ids[event.asset.identifier], event.timestamp, position,
+                event.timestamp + position,
             ))
 
 
