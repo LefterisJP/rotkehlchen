@@ -332,6 +332,7 @@ class DBAccountingRules:
             links: dict[LINKABLE_ACCOUNTING_PROPERTIES, LINKABLE_ACCOUNTING_SETTINGS_NAME],
             identifier: int,
             event_ids: list[int] | None = None,
+            cursor: DBCursor | None = None,
     ) -> None:
         """
         Edit accounting rule properties (type, subtype, counterparty) for the rule with the
@@ -339,7 +340,10 @@ class DBAccountingRules:
         May raise:
         - InputError: if no event gets updated
         """
-        with self.db.conn.write_ctx() as write_cursor:
+        cursor_ctx = (
+            contextlib.nullcontext(cursor) if cursor is not None else self.db.conn.write_ctx()
+        )
+        with cursor_ctx as write_cursor:
             if (previous := write_cursor.execute(
                 'SELECT type, subtype, is_event_specific FROM accounting_rules WHERE identifier=?',
                 (identifier,),

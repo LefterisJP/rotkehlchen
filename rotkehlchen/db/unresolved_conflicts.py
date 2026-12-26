@@ -10,7 +10,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.utils.mixins.enums import DBIntEnumMixIn
 
 if TYPE_CHECKING:
-    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.dbhandler import DBCursor, DBHandler
     from rotkehlchen.db.filtering import DBFilterQuery
 
 
@@ -58,12 +58,12 @@ class DBRemoteConflicts:
     def __init__(self, db_handler: DBHandler) -> None:
         self.db = db_handler
 
-    def save_conflicts(self, conflicts: list[tuple[int, str, int]]) -> None:
-        with self.db.user_write() as write_cursor:
-            write_cursor.executemany(
-                'INSERT INTO unresolved_remote_conflicts(local_id, remote_data, type) VALUES(?, ?, ?)',  # noqa: E501
-                conflicts,
-            )
+    @staticmethod
+    def save_conflicts(write_cursor: DBCursor, conflicts: list[tuple[int, str, int]]) -> None:
+        write_cursor.executemany(
+            'INSERT INTO unresolved_remote_conflicts(local_id, remote_data, type) VALUES(?, ?, ?)',
+            conflicts,
+        )
 
     def list_accounting_conflicts(self, filter_query: DBFilterQuery) -> list[dict[str, Any]]:
         """
