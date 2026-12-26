@@ -11,6 +11,7 @@ from eth_utils import is_address, to_checksum_address
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
+from rotkehlchen.accounting.eigenlayer import get_accounting_events
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -1077,15 +1078,11 @@ def process_historical_balances(
                 ('history_events_identifier', True),
             ],
             exclude_ignored_assets=True,
-            exclude_untracked_withdrawals=True,
         )
         if from_ts is not None:
             event_filter.timestamp_filter.from_ts = Timestamp(from_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        events = DBHistoryEvents(database).get_history_events_internal(
-            cursor=cursor,
-            filter_query=event_filter,
-        )
+        events, _ = get_accounting_events(cursor, DBHistoryEvents(database), event_filter)
 
     modified_buckets: ModifiedBuckets = {}
     if from_ts is not None:

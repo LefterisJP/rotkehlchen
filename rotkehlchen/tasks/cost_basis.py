@@ -97,6 +97,7 @@ from rotkehlchen.accounting.cost_basis.uniswap import (
     PositionChange,
     position_changes,
 )
+from rotkehlchen.accounting.eigenlayer import get_accounting_events
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -519,6 +520,7 @@ class _CostBasisPass:
         self.from_ts = from_ts
         self.stored_basis = stored_basis
         self.tracked_eth_accounts = tracked_eth_accounts
+        self.eigenpod_withdrawals: set[int] = set()
         self.ignored_asset_ids: set[str] = set() if ignored_asset_ids is None else ignored_asset_ids  # noqa: E501
         self._confirmed_standalone_ids: set[int] = (
             set() if confirmed_standalone_ids is None else confirmed_standalone_ids
@@ -3015,7 +3017,8 @@ class _CostBasisPass:
                 if (
                     isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
                     self.tracked_eth_accounts is not None and
-                    event.location_label not in self.tracked_eth_accounts
+                    event.location_label not in self.tracked_eth_accounts and
+                    event.identifier not in self.eigenpod_withdrawals
                 ):
                     return
 
@@ -4456,14 +4459,12 @@ def _process_cost_basis(
             exclude_ignored_assets=False,
             exclude_fully_ignored_groups=len(ignored_asset_ids) != 0,
             exclude_ignored_actions=True,
-            exclude_untracked_withdrawals=True,
         )
         if start_ts != 0:
             event_filter.timestamp_filter.from_ts = Timestamp(start_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        raw_events = events_db.get_history_events_internal(
-            cursor=cursor,
-            filter_query=event_filter,
+        raw_events, cost_basis_pass.eigenpod_withdrawals = get_accounting_events(
+            cursor, events_db, event_filter,
         )
 
         if A_BTC.identifier not in ignored_asset_ids and A_BCH.identifier not in ignored_asset_ids:
