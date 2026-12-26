@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.locations.chains import is_evm_location, location_to_chain_id
+from rotkehlchen.utils.misc import ts_sec_to_ms
 
 if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -56,7 +57,7 @@ def order_evm_blocks(cursor: DBCursor, events: list[HistoryBaseEntry]) -> None:
     for chain_id, tx_hashes in hashes.items():
         for chunk, placeholders in get_query_chunks(data=list(tx_hashes)):
             blocks.update({
-                (chain_id, tx_hash, timestamp): block
+                (chain_id, tx_hash, ts_sec_to_ms(timestamp)): block
                 for tx_hash, timestamp, block in cursor.execute(
                     'SELECT tx_hash, timestamp, block_number FROM evm_transactions '
                     f'WHERE chain_id=? AND block_number>0 AND tx_hash IN ({placeholders})',
@@ -68,7 +69,7 @@ def order_evm_blocks(cursor: DBCursor, events: list[HistoryBaseEntry]) -> None:
         groups = [list(legs) for _, legs in groupby(
             events[start:end], key=attrgetter('group_identifier'),
         )]
-        timestamp = events[start].timestamp // 1000
+        timestamp = events[start].timestamp
         for chain_id, group in ties.items():
             ordered = []
             for index, tx_hash in group:

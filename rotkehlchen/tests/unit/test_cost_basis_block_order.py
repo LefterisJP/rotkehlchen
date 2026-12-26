@@ -73,7 +73,9 @@ def test_distinct_blocks_at_same_timestamp(
     )
 
 
-@pytest.mark.parametrize('case', ['distinct', 'same', 'missing', 'placeholder', 'edited', 'other'])
+@pytest.mark.parametrize('case', [
+    'distinct', 'same', 'missing', 'placeholder', 'edited', 'subsecond', 'other',
+])
 def test_order_preserves_whole_groups(database: DBHandler, case: str) -> None:
     """Only move comparable groups. An unrelated chain retains its slot between them."""
     t = Timestamp(1770000000)
@@ -100,6 +102,9 @@ def test_order_preserves_whole_groups(database: DBHandler, case: str) -> None:
         t, HistoryEventType.RECEIVE, tx_ref=early_tx.tx_hash, location=LOCATION_ARBITRUM_ONE,
     )
     events: list[HistoryBaseEntry] = [late, fee, other, early]
+    if case == 'subsecond':
+        for event in events:
+            event.timestamp = TimestampMS(event.timestamp + 1)
     with database.user_write() as cursor:
         DBEvmTx(database).add_transactions(
             cursor, [late_tx] if case == 'missing' else [late_tx, early_tx],
