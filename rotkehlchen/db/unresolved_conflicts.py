@@ -123,42 +123,36 @@ class DBRemoteConflicts:
         - InputError: if a conflict couldn't be found
         - KeyError: if the remote data doesn't have the expected format
         """
-        use_remote_updates, updated_rules_data = {}, []
         serialized_type = ConflictType.ACCOUNTING_RULE.serialize_for_db()
-        # extract ids that will keep local version of rules and remote information for
-        # remote resolution rules.
-        with self.db.conn.read_ctx() as cursor:
-            for local_id, solve_using in conflicts:
-                if solve_using == 'local':
-                    updated_rules_data.append((serialized_type, local_id))
-                else:
-                    cursor.execute(
-                        'SELECT remote_data FROM unresolved_remote_conflicts WHERE '
-                        'type=? AND local_id=?',
-                        (serialized_type, local_id),
-                    )
-                    if (raw_remote_data := cursor.fetchone()) is None:
-                        raise InputError(f'Conflict not found for local id {local_id}')
-                    use_remote_updates[local_id] = json.loads(raw_remote_data[0])
-
         accounting_db = DBAccountingRules(self.db)
-        for local_id, remote_data in use_remote_updates.items():
-            accounting_db.update_accounting_rule(
-                event_type=HistoryEventType.deserialize(remote_data['event_type']),
-                event_subtype=HistoryEventSubType.deserialize(remote_data['event_subtype']),
-                counterparty=remote_data['counterparty'],
-                rule=build_rule_from_remote_data(remote_data),
-                links=remote_data.get('links', {}),
-                identifier=local_id,
-            )
-            updated_rules_data.append((serialized_type, local_id))
+        delete_query = 'DELETE FROM unresolved_remote_conflicts WHERE type=? AND local_id=?'
+        keep_local = []
+        for local_id, solve_using in conflicts:
+            if solve_using == 'local':
+                keep_local.append((serialized_type, local_id))
+                continue
 
-        # delete the conflicts for the rules that have been updated
-        with self.db.conn.write_ctx() as write_cursor:
-            write_cursor.executemany(
-                'DELETE FROM unresolved_remote_conflicts WHERE type=? AND local_id=?',
-                updated_rules_data,
-            )
+            # Commit each choice with its rule, even when a later choice in the batch fails.
+            with self.db.user_write() as cursor:
+                if (row := cursor.execute(
+                    f'{delete_query} RETURNING remote_data', (serialized_type, local_id),
+                ).fetchone()) is None:
+                    raise InputError(f'Conflict not found for local id {local_id}')
+
+                remote_data = json.loads(row[0])
+                accounting_db.update_accounting_rule(
+                    cursor=cursor,
+                    event_type=HistoryEventType.deserialize(remote_data['event_type']),
+                    event_subtype=HistoryEventSubType.deserialize(remote_data['event_subtype']),
+                    counterparty=remote_data['counterparty'],
+                    rule=build_rule_from_remote_data(remote_data),
+                    links=remote_data.get('links', {}),
+                    identifier=local_id,
+                )
+
+        if keep_local:
+            with self.db.user_write() as cursor:
+                cursor.executemany(delete_query, keep_local)
 
     def solve_all_conflicts(self, solve_all_using: Literal['remote', 'local']) -> None:
         with self.db.conn.read_ctx() as cursor:
