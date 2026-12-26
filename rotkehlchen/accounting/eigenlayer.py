@@ -1,17 +1,22 @@
 """Account for verified EigenPods without tracking them as general-purpose wallets."""
 
+from collections import defaultdict
 from typing import TYPE_CHECKING, NamedTuple
 
 from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
     CPT_EIGENLAYER,
+    EIGENPOD_DELAYED_WITHDRAWAL_ROUTER,
     EIGENPOD_MANAGER,
     POD_DEPLOYED,
 )
+from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.filtering import (
     DBMultiStringFilter,
     DBNestedFilter,
     DBUntrackedWithdrawalsFilter,
+    EvmEventFilterQuery,
 )
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -24,16 +29,109 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import HistoryEventFilterQuery
     from rotkehlchen.db.history_events import DBHistoryEvents
+    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.types import ChecksumEvmAddress, TimestampMS
+    from rotkehlchen.types import TimestampMS
 
 
 class _Pod(NamedTuple):
-    owner: ChecksumEvmAddress
+    owner: str
     deployed: TimestampMS
 
 
-def _owned_pods(cursor: DBCursor) -> dict[str, _Pod]:
+class EigenpodMove(NamedTuple):
+    pod: str
+    owner: str
+    is_claim: bool
+    positions: range
+    pending: range
+
+
+class EigenpodInventory(NamedTuple):
+    withdrawals: set[int]
+    moves: dict[int, EigenpodMove]
+
+
+def _queue_moves(
+        cursor: DBCursor,
+        events_db: DBHistoryEvents,
+        pods: dict[str, _Pod],
+) -> dict[int, EigenpodMove]:
+    """Resolve the recipient's queue across checkpoints. A claim's count is cumulative.
+
+    Only the same-owner prefix with consecutive indices and exact totals can carry
+    inventory. A different beneficiary or a gap leaves further payouts unresolved.
+    """
+    router = events_db.get_history_events_internal(
+        cursor=cursor,
+        filter_query=EvmEventFilterQuery.make(
+            addresses=[EIGENPOD_DELAYED_WITHDRAWAL_ROUTER],
+            counterparties=[CPT_EIGENLAYER],
+            location=LOCATION_ETHEREUM,
+            assets=(A_ETH,),
+            exclude_ignored_actions=True,
+            exclude_ignored_assets=True,
+            order_by_rules=[
+                ('timestamp', True), ('sequence_index', True), ('history_events_identifier', True),
+            ],
+        ),
+    )
+    if len(router) == 0:
+        return {}
+
+    protected = events_db.get_event_mapping_states(
+        cursor=cursor, location=None,
+        entry_identifiers=[e.identifier for e in router if e.identifier is not None],
+    )
+    by_owner = {info.owner: address for address, info in pods.items()}
+    amounts: defaultdict[str, list[FVal]] = defaultdict(list)
+    completed: defaultdict[str, int] = defaultdict(int)
+    moves: dict[int, EigenpodMove] = {}
+    for event in router:
+        data = event.extra_data if isinstance(event.extra_data, dict) else {}
+        request = event.event_type == HistoryEventType.INFORMATIONAL
+        owner = data.get('recipient') if request else event.location_label
+        if not isinstance(owner, str) or (pod := by_owner.get(owner)) is None:
+            continue
+
+        pending = amounts[owner]
+        if (
+            event.identifier is None or event.identifier in protected or
+            event.timestamp <= pods[pod].deployed or event.location_label != owner or
+            event.event_subtype != HistoryEventSubType.NONE or event.amount <= ZERO
+        ):
+            del by_owner[owner]
+            continue
+
+        if request:
+            index = data.get('delayed_withdrawal_index')
+            if type(index) is not int or index != len(pending):
+                del by_owner[owner]
+                continue
+
+            pending.append(event.amount)
+            positions = range(index, index + 1)
+        else:
+            count = data.get('delayed_withdrawals_completed')
+            if (
+                event.event_type != HistoryEventType.TRANSFER or
+                type(count) is not int or not completed[owner] < count <= len(pending) or
+                sum(pending[completed[owner]:count], ZERO) != event.amount
+            ):
+                del by_owner[owner]
+                continue
+            positions = range(completed[owner], count)
+            completed[owner] = count
+
+        moves[event.identifier] = EigenpodMove(
+            pod=pod, owner=owner, is_claim=not request, positions=positions,
+            pending=range(completed[owner], len(pending)),
+        )
+
+    return moves
+
+
+def get_verified_eigenpods(cursor: DBCursor) -> dict[str, _Pod]:
     """Require the deployment log from the manager and its original, visible history event."""
     pods: dict[str, _Pod] = {}
     for owner, timestamp, pod_topic, owner_topic in cursor.execute(
@@ -41,9 +139,11 @@ def _owned_pods(cursor: DBCursor) -> dict[str, _Pod]:
         'JOIN history_events h ON h.identifier=c.identifier '
         'JOIN blockchain_accounts a ON a.blockchain=? AND a.account=h.location_label '
         'JOIN evm_transactions t ON t.chain_id=? AND t.tx_hash=c.tx_ref '
-        'AND t.timestamp*1000=h.timestamp '
+        'AND t.timestamp*1000=h.timestamp AND t.block_number>0 '
         'JOIN evmtx_receipts r ON r.tx_id=t.identifier AND r.status=1 '
         'JOIN evmtx_receipt_logs l ON l.tx_id=r.tx_id AND l.address=c.address '
+        'AND length(l.data)=0 AND NOT EXISTS (SELECT 1 FROM evmtx_receipt_log_topics '
+        'WHERE log=l.identifier AND topic_index>2) '
         'JOIN evmtx_receipt_log_topics s ON s.log=l.identifier AND s.topic_index=0 AND s.topic=? '
         'JOIN evmtx_receipt_log_topics p ON p.log=l.identifier AND p.topic_index=1 '
         'JOIN evmtx_receipt_log_topics o ON o.log=l.identifier AND o.topic_index=2 '
@@ -76,13 +176,13 @@ def get_accounting_events(
         cursor: DBCursor,
         events_db: DBHistoryEvents,
         event_filter: HistoryEventFilterQuery,
-) -> tuple[list[HistoryBaseEntry], set[int]]:
+) -> tuple[list[HistoryBaseEntry], EigenpodInventory]:
     """Include verified validator withdrawals in both accounting passes.
 
     A pod can be explicitly tracked. Its existing withdrawals then follow the ordinary
     account filter once, regardless of whether a deployment was decoded.
     """
-    pods = _owned_pods(cursor)
+    pods = get_verified_eigenpods(cursor)
     untracked = pods.keys() - {
         row[0] for row in cursor.execute(
             'SELECT account FROM blockchain_accounts WHERE blockchain=?',
@@ -95,8 +195,9 @@ def get_accounting_events(
         DBMultiStringFilter(and_op=True, column='location_label', values=list(untracked)),
     ]) if untracked else tracked)
     events = events_db.get_history_events_internal(cursor=cursor, filter_query=event_filter)
+    moves = _queue_moves(cursor, events_db, pods) if pods else {}
     if len(untracked) == 0:
-        return events, set()
+        return events, EigenpodInventory(set(), moves)
 
     validators = dict(cursor.execute(
         "SELECT validator_index, withdrawal_address FROM eth2_validators "
@@ -116,4 +217,4 @@ def get_accounting_events(
 
         result.append(event)
 
-    return result, accepted
+    return result, EigenpodInventory(accepted, moves)

@@ -97,11 +97,11 @@ def test_eigenlayer_multiple_requests(
         assert event.notes == f'Start a delayed withdrawal of {amount} ETH from Eigenlayer{suffix}'
         assert event.event_type == HistoryEventType.INFORMATIONAL
         assert event.event_subtype == HistoryEventSubType.NONE
-        assert event.amount == ZERO
+        assert event.amount == amount
         assert event.counterparty == CPT_EIGENLAYER
         assert event.location_label == owner
         assert event.extra_data == {
-            'recipient': owner, 'amount': str(amount), 'delayed_withdrawal_index': position,
+            'recipient': owner, 'delayed_withdrawal_index': position,
         }
 
 
@@ -188,9 +188,9 @@ def test_eigenlayer_request_scope(
     if case in ('other_router', 'extra_transfer', 'anonymous', 'empty_redemption'):
         expected += ' by processing 1 partial and 0 full beaconchain withdrawals'
     assert event.location_label == (other if case == 'recipient_only' else owner)
+    assert event.amount == amount
     assert event.extra_data == {
         'recipient': other if case == 'forwarded' else owner,
-        'amount': str(amount),
         'delayed_withdrawal_index': 0,
     }
     assert event.notes == expected

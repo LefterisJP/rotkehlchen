@@ -11,7 +11,7 @@ from eth_utils import is_address, to_checksum_address
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS, EXCHANGE
-from rotkehlchen.accounting.eigenlayer import get_accounting_events
+from rotkehlchen.accounting.eigenlayer import EigenpodMove, get_accounting_events
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -359,17 +359,38 @@ class Bucket(NamedTuple):
         }
 
     @classmethod
+    def eigenpod_transfer(cls, move: EigenpodMove) -> BucketEffects:
+        """Keep pending ETH separate from spendable funds and other router users."""
+        queued = cls(LOCATION_ETHEREUM, move.pod, CPT_EIGENLAYER, A_ETH.identifier)
+        if move.is_claim:
+            return [
+                (queued, EventDirection.OUT),
+                (cls(LOCATION_ETHEREUM, move.owner, None, A_ETH.identifier), EventDirection.IN),
+            ]
+        return [
+            (cls(LOCATION_ETHEREUM, move.pod, None, A_ETH.identifier), EventDirection.OUT),
+            (queued, EventDirection.IN),
+        ]
+
+    @classmethod
     def from_event(
             cls,
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
             single_exchange_labels: Mapping[str, str] | None = None,
+            eigenpod_moves: Mapping[int, EigenpodMove] | None = None,
     ) -> BucketEffects:
         """Returns list of (Bucket, direction) pairs affected by this event.
 
         See effects_with_rule for the cases handled.
         """
+        if (
+            eigenpod_moves and event.identifier is not None and
+            (move := eigenpod_moves.get(event.identifier)) is not None
+        ):
+            return cls.eigenpod_transfer(move)
+
         return cls.effects_with_rule(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
@@ -1082,7 +1103,7 @@ def process_historical_balances(
         if from_ts is not None:
             event_filter.timestamp_filter.from_ts = Timestamp(from_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        events, _ = get_accounting_events(cursor, DBHistoryEvents(database), event_filter)
+        events, eigenpods = get_accounting_events(cursor, DBHistoryEvents(database), event_filter)
 
     modified_buckets: ModifiedBuckets = {}
     if from_ts is not None:
@@ -1131,6 +1152,7 @@ def process_historical_balances(
     harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
     classify = partial(
         Bucket.from_event,
+        eigenpod_moves=eigenpods.moves,
         treat_eth2_as_eth=treat_eth2_as_eth,
         swapped_asset_ids=swapped_asset_ids,
         single_exchange_labels=single_exchange_labels,

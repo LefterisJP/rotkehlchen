@@ -358,11 +358,10 @@ class EigenlayerDecoder(CliqueAirdropDecoderInterface, ReloadableDecoderMixin):
             event_type=HistoryEventType.INFORMATIONAL,
             event_subtype=HistoryEventSubType.NONE,
             asset=A_ETH,
-            amount=ZERO,
+            amount=amount,
             location_label=pod_owner,
             extra_data={
                 'recipient': recipient,
-                'amount': str(amount),
                 'delayed_withdrawal_index': int.from_bytes(context.tx_log.data[96:]),
             },
             notes=notes,
