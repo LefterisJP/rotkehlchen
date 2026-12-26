@@ -21,11 +21,7 @@ from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.settings import CachedSettings
-from rotkehlchen.db.unresolved_conflicts import (
-    ConflictType,
-    DBRemoteConflicts,
-    build_rule_from_remote_data,
-)
+from rotkehlchen.db.unresolved_conflicts import DBRemoteConflicts, build_rule_from_remote_data
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError, cause_for_undecodable_body
@@ -65,6 +61,7 @@ from .constants import (
     LINKABLE_ACCOUNTING_PROPERTIES,
     LINKABLE_ACCOUNTING_SETTINGS_NAME,
     NO_ACCOUNTING_COUNTERPARTY,
+    ConflictType,
     UpdateType,
 )
 

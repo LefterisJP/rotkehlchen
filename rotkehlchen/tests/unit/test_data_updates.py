@@ -22,9 +22,10 @@ from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.constants import ConflictType
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery, AddressbookFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.unresolved_conflicts import ConflictType, DBRemoteConflicts
+from rotkehlchen.db.unresolved_conflicts import DBRemoteConflicts
 from rotkehlchen.db.updates import (
     PENDING_RPC_NODES_UPDATE,
     SPAM_ASSETS_UPDATE_BATCH_SIZE,
@@ -1562,6 +1563,55 @@ def test_accounting_rule_default_recovery(data_updater: RotkiDataUpdater) -> Non
             assert database.get_static_cache(
                 cursor, DBCacheStatic.ACCOUNTING_RULE_DEFAULTS,
             ) is None
+
+
+@pytest.mark.parametrize('change', ['edit', 'import', 'renumber', 'same key'])
+def test_accounting_conflict_tracks_rule_key(data_updater: RotkiDataUpdater, change: str) -> None:
+    """An old remote choice must never overwrite a different rule that reused the local ID."""
+    rules = DBAccountingRules(data_updater.user_db)
+    local_id = rules.add_accounting_rule(
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty='test_counterparty',
+        rule=BaseEventSettings(True, False, False), links={},
+    )
+    data_updater.update_accounting_rules([ACCOUNTING_RULES_DATA['accounting_rules'][1]], 1)
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == [
+            (local_id,),
+        ]
+
+    if change in ('edit', 'same key'):
+        rules.update_accounting_rule(
+            identifier=local_id, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            counterparty='other' if change == 'edit' else 'test_counterparty',
+            rule=BaseEventSettings(True, False, True), links={},
+        )
+    else:
+        original = rules.get_accounting_rules_and_properties()['accounting_rules'][local_id]
+        imported = {local_id: original | {'counterparty': 'other'}}
+        if change == 'renumber':
+            imported[local_id + 1] = original
+
+        assert rules.import_accounting_rules(imported, {}) == (True, '')
+
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert list(cursor.execute('SELECT local_id FROM unresolved_remote_conflicts')) == {
+            'edit': [],
+            'import': [],
+            'renumber': [(local_id + 1,)],
+            'same key': [(local_id,)],
+        }[change]
+
+    DBRemoteConflicts(data_updater.user_db).solve_all_conflicts('remote')
+    with data_updater.user_db.conn.read_ctx() as cursor:
+        assert dict(cursor.execute('SELECT counterparty, taxable FROM accounting_rules')) == {
+            'edit': {'other': True},
+            'import': {'other': True},
+            'renumber': {'other': True, 'test_counterparty': False},
+            'same key': {'test_counterparty': False},
+        }[change]
 
 
 @pytest.mark.parametrize('bad_update', [

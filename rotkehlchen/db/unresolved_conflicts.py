@@ -1,21 +1,15 @@
 import json
-from enum import auto
 from typing import TYPE_CHECKING, Any, Literal
 
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.db.accounting_rules import DBAccountingRules
-from rotkehlchen.db.constants import NO_ACCOUNTING_COUNTERPARTY
+from rotkehlchen.db.constants import NO_ACCOUNTING_COUNTERPARTY, ConflictType
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.utils.mixins.enums import DBIntEnumMixIn
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBCursor, DBHandler
     from rotkehlchen.db.filtering import DBFilterQuery
-
-
-class ConflictType(DBIntEnumMixIn):
-    ACCOUNTING_RULE = auto()
 
 
 def _serialize_accounting_dict_to_rule(raw_data: dict[str, Any]) -> dict[str, Any]:
