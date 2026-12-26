@@ -68,25 +68,19 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
         self.rewards_address = rewards_address
         self.bulker_address = bulker_address
         self.wrapped_native_counterparty = wrapped_native_counterparty
-        self.underlying_tokens: dict[EvmToken, EvmToken | None] = {}
 
-    def _get_compound_underlying_token(self, compound_token: EvmToken) -> EvmToken | None:
-        """Get the underlying token for a compound token."""
-        if compound_token not in self.underlying_tokens:
-            if len(compound_token.underlying_tokens) == 0:
-                log.debug('No underlying tokens found for %s', compound_token)
-                self.underlying_tokens[compound_token] = None
-            else:
-                try:  # if not in cached mapping, fetch from DB and add it
-                    self.underlying_tokens[compound_token] = EvmToken(evm_address_to_identifier(
-                        address=compound_token.underlying_tokens[0].address,
-                        chain_id=self.node_inquirer.chain_id,
-                        token_type=compound_token.underlying_tokens[0].token_kind,
-                    ))
-                except (WrongAssetType, UnknownAsset) as e:
-                    log.error('Could not derive underlying token from %s: %s', compound_token, e)
+    @staticmethod
+    def _get_compound_underlying_token(compound_token: EvmToken) -> EvmToken | None:
+        # The market instance bound to the decoder can predate an asset update. Only the
+        # shared resolver cache is invalidated when an underlying mapping changes.
+        try:
+            if not (tokens := compound_token.resolve_to_evm_token().underlying_tokens):
+                return None
 
-        return self.underlying_tokens.get(compound_token)  # return from cached mapping
+            return Asset(tokens[0].get_identifier(compound_token.chain_id)).resolve_to_evm_token()
+        except (WrongAssetType, UnknownAsset) as e:
+            log.error('Could not derive underlying token from %s: %s', compound_token, e)
+            return None
 
     def decode_reward_claim(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode a compound v3 reward claiming"""
