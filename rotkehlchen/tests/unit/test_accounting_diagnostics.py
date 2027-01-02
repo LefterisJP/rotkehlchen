@@ -10,7 +10,7 @@ from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_AAVE, A_ETH, A_EUR, A_LEND, A_USDC
+from rotkehlchen.constants.assets import A_AAVE, A_ETH, A_ETH2, A_EUR, A_LEND, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -1897,3 +1897,80 @@ def test_accounting_impact(database: DBHandler) -> None:
     other, = rank_accounting_issues(database, limit=2)['entries']
     assert other['stop_event_identifier'] == ids[3]
     assert other['affected_later_events'] == 0
+
+
+def test_impact_counts_each_transfer_once_per_bucket(database: DBHandler) -> None:
+    _add(database, [
+        _event(1000, HistoryEventType.SPEND, '1'),
+        _event(2000, HistoryEventType.TRANSFER, '2', address=TEST_ADDR1),
+        _event(3000, HistoryEventType.TRANSFER, '3', address=TEST_ADDR2),
+    ])
+    process_historical_balances(database, database.msg_aggregator)
+    entry, = rank_accounting_issues(database, limit=1)['entries']
+    assert entry['affected_later_events'] == trace_bucket(database, WALLET)['summary']['skipped_after_stop'] == 2  # noqa: E501
+
+
+def test_impact_moved_trigger(database: DBHandler) -> None:
+    """An edit keeps the ID but moves the event away from the stored stop."""
+    event = _event(1000, HistoryEventType.SPEND, '1')
+    event.identifier, _ = _add(database, [event, _event(2000, HistoryEventType.RECEIVE, '2')])
+    process_historical_balances(database, database.msg_aggregator)
+    event.timestamp = TimestampMS(3000)
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).edit_history_event(cursor, event, HistoryMappingState.CUSTOMIZED)
+    entry, = rank_accounting_issues(database, limit=1)['entries']
+    assert entry['blocked'] is True
+    assert entry['affected_later_events'] is None
+
+
+def test_impact_cost_basis_order_and_shared_group(database: DBHandler) -> None:
+    """Only the second and third shortfalls are at or after the balance stop."""
+    tx_hash = make_evm_tx_hash()
+    spends = [
+        _event(2000, HistoryEventType.SPEND, '1', tx_hash=tx_hash, sequence_index=i)
+        for i in range(3)
+    ]
+    _, *ids = _add(database, [_event(1000, HistoryEventType.RECEIVE, '1'), *spends])
+    process_historical_balances(database, database.msg_aggregator)
+    manager = DataIssuesManager(database)
+    shortfalls = [manager.write_issue(
+        kind=IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': event_id, 'group_identifier': spends[0].group_identifier,
+            'requested_amount': '1', 'covered_amount': '0', 'uncovered_amount': '1',
+            'fallback_basis': '0',
+        },
+        ts_start=2000,
+        ts_end=2000,
+    ) for event_id in ids]
+    entry, = rank_accounting_issues(database, limit=1)['entries']
+    assert entry['stop_event_identifier'] == ids[1]
+    assert entry['kind'] == IssueKind.NEGATIVE_BALANCE
+    assert entry['affected_later_events'] == 1
+    assert entry['issues_in_bucket'] == 4
+    assert entry['same_group_count'] == 3
+    assert {row['issue_id'] for row in entry['same_group']} == set(shortfalls)
+    assert entry['cost_basis_at_or_after_stop'] == 2
+
+
+def test_impact_includes_merged_and_replaced_assets(database: DBHandler) -> None:
+    try:
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(treat_eth2_as_eth=True))
+        _add(database, [
+            _event(1000, HistoryEventType.SPEND, '1', asset=A_ETH2),
+            _event(2000, HistoryEventType.RECEIVE, '1'),
+            _event(3000, HistoryEventType.SPEND, '1', asset=A_AAVE),
+            _event(4000, HistoryEventType.RECEIVE, '1', asset=A_LEND),
+        ])
+        process_historical_balances(database, database.msg_aggregator)
+        assert {
+            entry['bucket']['asset']: entry['affected_later_events']
+            for entry in rank_accounting_issues(database, limit=10)['entries']
+        } == {A_ETH.identifier: 1, A_AAVE.identifier: 1}
+    finally:
+        CachedSettings().reset()

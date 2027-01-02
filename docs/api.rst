@@ -17306,15 +17306,20 @@ vouched for.
 
     Requires premium. Rank distinct buckets by the number of balance effects after
     the stored stop, related basis issues at or after the stop and issue count.
-    A transfer can affect multiple buckets. Related issues and shared event groups
-    indicate overlap only. Check processing freshness before interpreting counts.
+    Ties at the stop timestamp follow balance replay order. A transfer can affect
+    multiple buckets but counts once per bucket. Related issues and shared event
+    groups indicate overlap only. Check processing freshness before interpreting counts.
 
     :reqjson array states: Optional nonempty subset of open, unresolved and auto_remediating
     :reqjson integer limit: Maximum buckets, 1 to 100, default 10
     :resjson object result: Processing revision, pre-limit issue and bucket totals and entries.
       Each entry includes a representative issue, bucket, issue counts by kind and up
-      to ten other issues from the same group. Impact is null for a missing trigger.
-    :statuscode 400: Invalid state or limit
+      to ten other issues from the same group. The later event count is zero for a bucket
+      without a stop and null when its trigger is missing, filtered or moved in time.
+    :statuscode 200: The ranked buckets.
+    :statuscode 400: Invalid state or limit.
+    :statuscode 401: No user is currently logged in.
+    :statuscode 403: The user does not have a premium subscription.
 
   .. http:post:: /api/(version)/data_issues/diagnostics/bucket_trace
 

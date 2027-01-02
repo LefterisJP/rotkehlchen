@@ -13,7 +13,7 @@ import logging
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from itertools import groupby, starmap
+from itertools import groupby, islice, starmap
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -32,7 +32,7 @@ from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_GRT, A_GRT_ARB
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import TX_DECODED, HistoryMappingState
+from rotkehlchen.db.constants import SQL_VARIABLE_CHUNK_SIZE, TX_DECODED, HistoryMappingState
 from rotkehlchen.db.event_metrics import BALANCE_REPLAY_SEQUENCE
 from rotkehlchen.db.filtering import DataIssuesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -68,6 +68,7 @@ from rotkehlchen.tasks.historical_balances import (
     get_single_exchange_labels,
     is_harvest_exit,
     is_self_transfer,
+    resolve_bucket_asset_ids,
     staking_reward,
 )
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, Timestamp, TimestampMS
@@ -1349,47 +1350,102 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
     return explanation
 
 
+type _ReplayPositions = dict[tuple[int, int | None], int]
+
+
+def _impact_assets(stops: dict[Bucket, BucketStop], merge_eth: bool) -> tuple[Asset, ...] | None:
+    """Restrict wallet scans to assets which can feed a stopped bucket.
+
+    Protocol effects can cross assets, e.g. Graph migrations and ExtraFi reserves.
+    Fall back to an unrestricted scan for those or a very large asset set.
+    """
+    if any(bucket.protocol is not None for bucket in stops):
+        return None
+
+    identifiers = {
+        asset for bucket in stops for asset in wallet_bucket_assets(bucket.asset, merge_eth)
+    }
+    replacements = GlobalDBHandler().get_asset_replacements()
+    identifiers.update(source for source, target in replacements.items() if target in identifiers)
+    if len(identifiers) > SQL_VARIABLE_CHUNK_SIZE:
+        return None
+
+    return tuple(Asset(identifier) for identifier in identifiers)
+
+
+def _at_or_after_stop(
+        timestamp: int,
+        identifier: int | None,
+        stop: BucketStop,
+        positions: _ReplayPositions,
+) -> bool:
+    """A timestamp tie alone cannot put a shortfall after a missing stop event."""
+    if timestamp != stop.event_timestamp:
+        return timestamp > stop.event_timestamp
+
+    return identifier == stop.event_identifier or (
+        (position := positions.get((timestamp, identifier))) is not None and
+        (trigger := positions.get((timestamp, stop.event_identifier))) is not None and
+        position >= trigger
+    )
+
+
 def _count_later_effects(
         database: DBHandler,
         cursor: DBCursor,
         stops: dict[Bucket, BucketStop],
-) -> dict[Bucket, int]:
-    """Visit each event once, counting only effects after the exact stored trigger.
+) -> tuple[dict[Bucket, int], _ReplayPositions]:
+    """Count each event once per stopped bucket. Only ties with a stop need replay order.
 
-    Missing or filtered triggers have unknown impact. Two buckets can count the same
-    transfer. Use the replay order for effects with the same timestamp.
+    Missing, moved or filtered triggers have unknown impact. A transfer can affect two
+    buckets, but a self-transfer has a single closing balance.
     """
     if not stops:
-        return {}
+        return {}, {}
 
+    stop_times = {stop.event_timestamp for stop in stops.values()}
+    merge_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    assets = _impact_assets(stops, merge_eth)
     events, pods = get_accounting_events(
         cursor, DBHistoryEvents(database), HistoryEventFilterQuery.make(
-            from_ts=Timestamp(min(stop.event_timestamp for stop in stops.values()) // 1000),
+            from_ts=Timestamp(min(stop_times) // 1000),
+            assets=assets,
             exclude_ignored_assets=True,
             order_by_rules=[
                 ('timestamp', True), ('sequence_index', True), ('history_events_identifier', True),
             ],
         ),
+        include_eigenpods=assets is None or A_ETH in assets,
     )
-    _order_trace_events(database, cursor, events)
+    tied = [event for event in events if event.timestamp in stop_times]
+    _order_trace_events(database, cursor, tied)
+    positions: _ReplayPositions = {
+        (event.timestamp, event.identifier): i for i, event in enumerate(tied)
+    }
     labels = get_single_exchange_labels(cursor=cursor, database=database)
-    merge_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
-    swapped = GlobalDBHandler().get_asset_replacements()
-    counts: dict[Bucket, int] = {}
+    swapped = resolve_bucket_asset_ids(events, merge_eth)
+    counts: Counter[Bucket] = Counter()
+    found: set[Bucket] = set()
     for event in events:
-        for bucket, _ in Bucket.from_event(
+        effects = Bucket.from_event(
             event=event,
             treat_eth2_as_eth=merge_eth,
             single_exchange_labels=labels,
             eigenpod_moves=pods.moves,
             swapped_asset_ids=swapped,
-        ):
-            if bucket in counts:
+        )
+        if is_self_transfer(effects):
+            effects = effects[:1]
+        for bucket, _ in effects:
+            if (stop := stops.get(bucket)) is None:
+                continue
+            if event.identifier == stop.event_identifier:
+                if event.timestamp == stop.event_timestamp:
+                    found.add(bucket)
+            elif _at_or_after_stop(event.timestamp, event.identifier, stop, positions):
                 counts[bucket] += 1
-            elif (stop := stops.get(bucket)) is not None and stop.event_identifier == event.identifier:  # noqa: E501
-                counts[bucket] = 0
 
-    return counts
+    return {bucket: counts[bucket] for bucket in found}, positions
 
 
 def rank_accounting_issues(
@@ -1417,7 +1473,7 @@ def rank_accounting_issues(
             bucket: stop for key, stop in get_bucket_stops(cursor).items()
             if (bucket := make_bucket(*key)) in by_bucket
         }
-        later = _count_later_effects(database, cursor, stops)
+        later, positions = _count_later_effects(database, cursor, stops)
 
     entries: list[dict[str, Any]] = []
     for bucket, related in by_bucket.items():
@@ -1442,11 +1498,13 @@ def rank_accounting_issues(
             'issues_in_bucket': len(related),
             'cost_basis_at_or_after_stop': sum(
                 issue.kind == IssueKind.MISSING_COST_BASIS and
-                issue.ts_start >= stop.event_timestamp
+                _at_or_after_stop(issue.ts_start, issue.event_identifier, stop, positions)
                 for issue in related
             ) if stop else 0,
             'auto_remediation_attempts': len(first.auto_remediation_attempts),
-            'same_group': [{'issue_id': i} for i in shared if i != first.id][:10],
+            'same_group': [
+                {'issue_id': i} for i in islice((i for i in shared if i != first.id), 10)
+            ],
             'same_group_count': max(len(shared) - 1, 0),
         })
 
