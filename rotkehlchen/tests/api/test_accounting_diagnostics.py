@@ -13,6 +13,8 @@ from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.constants import IssueKind
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.remediation import plans
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -451,14 +453,40 @@ def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:
     assert transfer_match['movement_event']['event_identifier'] == deposit_id
 
 
+@pytest.mark.parametrize('start_with_valid_premium', [False])
+def test_accounting_impact_requires_premium(rotkehlchen_api_server: APIServer) -> None:
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'accountingimpactresource'), json={},
+    )
+    assert response.status_code == HTTPStatus.FORBIDDEN
+
+
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 def test_accounting_impact_filters(rotkehlchen_api_server: APIServer) -> None:
     url = api_url_for(rotkehlchen_api_server, 'accountingimpactresource')
     invalid_filters: list[dict[str, object]] = [
-        {'states': []}, {'states': ['dismissed']}, {'limit': 0}, {'limit': 101},
+        {'states': []}, {'states': ['dismissed']}, {'limit': 0}, {'limit': 101}, {'limit': 1.5},
     ]
     for invalid in invalid_filters:
         assert requests.post(url, json=invalid).status_code == HTTPStatus.BAD_REQUEST
+    issue_id = DataIssuesManager(rotkehlchen_api_server.rest_api.rotkehlchen.data.db).write_issue(
+        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'latest_event_identifier': None, 'derived_balance': '0', 'observed_balance': '1',
+            'delta': '1', 'queried_at_ts': 1,
+        },
+        ts_start=1000,
+        ts_end=1000,
+    )
+    entry, = assert_proper_sync_response_with_result(requests.post(url, json={}))['entries']
+    assert entry['issue_id'] == issue_id
+    assert entry['issues_by_kind'] == {'current_balance_mismatch': 1}
+    assert entry['blocked'] is False
+    assert entry['affected_later_events'] == 0
     result = assert_proper_sync_response_with_result(requests.post(
         url, json={'states': ['auto_remediating', 'unresolved']},
     ))

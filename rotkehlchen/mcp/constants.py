@@ -30,7 +30,9 @@ claim verification without a successful on-chain check. Explain what remains unc
 
 Start with get_accounting_health for triage and explain_data_issue for a specific issue.
 Check freshness and missing prerequisites before drawing conclusions. Use list_data_issues to
-group related symptoms. Separate facts from hypotheses and investigate the earliest cause first.
+group related symptoms. With premium, use rank_accounting_issues to prioritize affected
+buckets. Shared groups suggest overlap but do not establish a common cause.
+Separate facts from hypotheses and investigate the earliest cause first.
 The chain is the source of truth for wallet balances. Local transactions, block assignments,
 receipts and internal transfers can come from a faulty or incomplete indexer. A matching receipt
 comparison can share the decoder's mistake. Treat local explanations as hypotheses.

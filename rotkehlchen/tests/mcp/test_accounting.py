@@ -53,15 +53,20 @@ def test_rank_accounting_issues(monkeypatch: pytest.MonkeyPatch) -> None:
         assert kwargs['json_data'] == {'limit': 1, 'states': ['unresolved']}
         return BackendOutcome(
             ok=True, status_code=HTTPStatus.OK, message='',
-            result={'entries': [{'issue_id': 7, 'bucket': DIAGNOSIS['bucket']}]},
+            result={'entries': [{
+                'issue_id': 7, 'bucket': DIAGNOSIS['bucket'], 'same_group': [{'issue_id': 8}],
+                'group_identifier': DIAGNOSIS['group_identifier'],
+            }]},
         )
 
     monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
     monkeypatch.setattr(accounting, 'query_backend', query)
     result = accounting.rank_accounting_issues(['unresolved'], 1)
-    assert TEST_ADDR1 not in str(result)
+    assert TEST_ADDR1 not in str(result) and TX_HASH not in str(result)
     entry, = result['result']['entries']
     assert entry['issue_ui_route'].endswith('?issue=7')
+    assert entry['same_group'][0]['issue_ui_route'].endswith('?issue=8')
+    assert get_reference_registry().resolve(entry['group_identifier'], 'strict') == f'1{TX_HASH}'
     assert get_reference_registry().resolve_bucket(entry['bucket']['bucket_ref']) == DIAGNOSIS['bucket']  # noqa: E501
 
 
